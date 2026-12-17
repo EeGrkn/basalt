@@ -87,6 +87,7 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
         e->name = f.name;
         e->bytes = f.bytes;
         e->used = ++clock_;
+        e->last_used = f.mtime;   // wall-clock seconds, so idle time stays meaningful across restarts
         e->mine = nk == NameKind::kConversation;
         if (e->mine) {
             std::string why;
@@ -150,6 +151,7 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
             }
             e->key = e->head.key;
             e->cvec = e->head.cvec != 0;
+            e->reuse = e->head.reuse;   // files written before the field existed carry 0
             for (uint64_t k : e->blocks) e->refs.push_back(part_name(identity_, 'b', k));
             for (uint64_t k : e->check_keys) e->refs.push_back(part_name(identity_, 's', k));
         }
@@ -269,7 +271,12 @@ ConversationStore::Entry* ConversationStore::find_entry_locked(const Match& m) c
 
 void ConversationStore::touch(const Match& m) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (Entry* e = find_entry_locked(m)) e->used = ++clock_;
+    // last_used only: the in_files path touches then loads, and a successful load increments the reuse count there,
+    // so incrementing here too would double count it
+    if (Entry* e = find_entry_locked(m)) {
+        e->used = ++clock_;
+        e->last_used = basalt::platform::file_time_now();
+    }
 }
 
 uint64_t ConversationStore::load_bytes(const Match& m, bool kv) const {
@@ -369,6 +376,20 @@ void ConversationStore::gc_locked(int64_t min_age) {
     }
 }
 
+namespace {
+
+// The disk tier's value score, mirroring the RAM tier's formula (ConversationCache's eviction_score): expected
+// prefill tokens saved per MiB of disk kept, (1 + reuse) over the hours idle since the last use.  Idle time is
+// wall-clock seconds (an entry's last_used is seeded from its file's mtime), so it stays meaningful across
+// restarts.  A pure computation over an entry's fields: no I/O and no locks in the eviction path.
+double value_score(uint32_t reuse, uint64_t bytes, size_t tokens, int64_t last_used, int64_t now) {
+    const double hours = (double) std::max<int64_t>(0, now - last_used) / 3600.0;
+    const double mib = (double) bytes / (1024.0 * 1024.0);
+    return mib > 0 ? (double) (1 + reuse) / (1.0 + hours) * (double) tokens / mib : 0.0;
+}
+
+}  // namespace
+
 void ConversationStore::evict_locked(uint64_t need) {
     if (need > budget_) return;
     const auto over = [&]() { return counted_bytes_locked() > budget_ - need; };
@@ -376,11 +397,21 @@ void ConversationStore::evict_locked(uint64_t need) {
         unlink_unread_locked();
         gc_locked(0);
     }
+    const int64_t now = value_eviction_ ? basalt::platform::file_time_now() : 0;   // once before the victim loop
     while (over()) {
         size_t victim = SIZE_MAX;
-        for (size_t i = 0; i < entries_.size(); ++i)
-            if (!entries_[i]->job && !reading_.count(entries_[i]->name) &&
-                (victim == SIZE_MAX || entries_[i]->used < entries_[victim]->used)) victim = i;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            const Entry& e = *entries_[i];
+            if (e.job || reading_.count(e.name)) continue;
+            if (victim == SIZE_MAX) { victim = i; continue; }
+            const Entry& best = *entries_[victim];
+            if (value_eviction_) {
+                // the lowest value leaves first; a tie goes to the less recently used (deterministic)
+                const double s = value_score(e.reuse, e.bytes, e.ids.size(), e.last_used, now);
+                const double b = value_score(best.reuse, best.bytes, best.ids.size(), best.last_used, now);
+                if (s < b || (s == b && e.used < best.used)) victim = i;
+            } else if (e.used < best.used) victim = i;
+        }
         if (victim == SIZE_MAX) break;
         drop_locked(victim);
         gc_locked(0);

@@ -47,7 +47,8 @@ struct Header {
     int64_t layer_lo, layer_hi;
     int64_t n_ids, n_imgs, n_checks, n_kv;
     int64_t block_cells, n_blocks, position;   // a block's index, a state's tokens
-    uint32_t n_sections, pad;
+    uint32_t n_sections, reuse;   // the conversation's reuse count: eviction metadata, not conversation bytes (the
+                                  // format version is unchanged, and files written before it read as 0)
     uint64_t table_offset, table_bytes, hash_offset, hash_count;
     uint64_t table_hash, hashes_hash, header_hash;
 };
@@ -266,6 +267,7 @@ struct ConversationStore::Job {
     SavedConversation image;                  ///< what put() queued (empty for a write())
     std::string name;
     uint64_t key = 0, bytes = 0;
+    uint32_t reuse = 0;                       ///< the carry-over count for the conversation file's header
     std::vector<std::string> held;            ///< part files it refers to, counted while it is written
     std::vector<uint64_t> blocks, check_keys;
 };
@@ -274,6 +276,8 @@ struct ConversationStore::Entry {
     uint64_t id = 0;                          ///< monotonic entry identity (stable across vector erasures)
     std::string name;                         ///< file name in the directory
     uint64_t key = 0, bytes = 0, used = 0;
+    uint32_t reuse = 0;                       ///< restores since the file was written (persisted in the header)
+    int64_t last_used = 0;                    ///< wall-clock seconds of the last use: the value policy's idle time
     bool mine = true;                         ///< written under this identity (others count for the budget only)
     bool cvec = true;
     std::vector<int32_t> ids;                 ///< live tokens
